@@ -32,7 +32,6 @@ for radio in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-devic
 	uci set wireless.$iface.ssid="$SSID"
 	uci set wireless.$iface.encryption='psk2'
 	uci set wireless.$iface.key="$KEY"
-	[ "$(uci -q get wireless.$radio.band)" = 2g ] && uci set wireless.$iface.multicast_to_unicast_all='1'
 	uci set wireless.$iface.disabled='0'
 done
 uci commit wireless
