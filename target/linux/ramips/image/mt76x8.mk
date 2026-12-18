@@ -8,6 +8,10 @@ DEFAULT_SOC := mt7628an
 DEVICE_VARS += SUPPORTED_TELTONIKA_DEVICES
 DEVICE_VARS += SUPPORTED_TELTONIKA_HW_MODS
 
+define Build/loader-kernel-ex5000
+	$(call Build/loader-common,LOADER_DATA="$@" KERNEL_CMDLINE="console=ttyS0$(comma)115200")
+endef
+
 define Build/creality_wb-01-factory
 	mv $@ $(dir $@)factory.bin
 	$(eval kernel_size=851968)
@@ -634,6 +638,33 @@ define Device/motorola_mwr03
   DEVICE_PACKAGES := kmod-mt76x2
 endef
 TARGET_DEVICES += motorola_mwr03
+
+define Device/netgear_ex5000
+  SOC := mt7628an
+  BLOCKSIZE := 64k
+  IMAGE_SIZE := 7872k
+  DEVICE_VENDOR := NETGEAR
+  DEVICE_MODEL := EX5000
+  # relayd: repeater pseudo-bridge used by /usr/sbin/ex5000-repeater
+  DEVICE_PACKAGES := kmod-mt76x2 relayd luci-proto-relay
+  LOADER_TYPE := bin
+  # Stock TBS U-Boot: reads <=3 MiB from 0x40000, raw-LZMA-decompresses it to
+  # 0x80010000 and jumps there without arguments. Wrap the kernel in the
+  # lzma-loader (relocates to LZMA_TEXT_START, passes a clean cmdline) and
+  # compress the loader with the same LZMA properties as the stock kernel.
+  KERNEL := $$(KERNEL_DTB) | loader-kernel-ex5000 | \
+	lzma-no-dict -lc3 -lp0 -pb2 | check-size 3072k
+  KERNEL_INITRAMFS := $$(KERNEL_DTB) | loader-kernel-ex5000
+  # mtdsplit_lzma finds the rootfs on an erase-block boundary
+  IMAGE/sysupgrade.bin := append-kernel | pad-to $$$$(BLOCKSIZE) | \
+	append-rootfs | pad-rootfs | check-size | append-metadata
+  # Payload for the stock web GUI; wrap with tools/mktbsimg.py (TBS .img).
+  # The stock upgrader accepts at most img_space = 0x780000 bytes.
+  IMAGES += factory-payload.bin
+  IMAGE/factory-payload.bin := append-kernel | pad-to $$$$(BLOCKSIZE) | \
+	append-rootfs | pad-rootfs | check-size 7680k
+endef
+TARGET_DEVICES += netgear_ex5000
 
 define Device/netgear_r6020
   $(Device/netgear_sercomm_nor)

@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * NETGEAR EX5000 (TBS ODM board MTK7628AN_AC1200): MT7628AN + MT7612E,
+ * 64 MB DDR2, 8 MB SPI NOR (MX25L6405D). Range extender, one Ethernet port.
+ *
+ * Boot chain: stock TBS U-Boot (runs at 0x81c00000) LZMA-decompresses the
+ * firmware partition head to 0x80010000 and jumps there with no arguments,
+ * so the kernel is wrapped in the OpenWrt lzma-loader (relocates itself,
+ * then unpacks the kernel to 0x80000000). U-Boot also re-checks a checksum
+ * kept in the "sysc"/llconfig config item every boot; OpenWrt disables that
+ * check once on first boot (uci-defaults) so sysupgrade keeps booting.
+ *
+ * Wi-Fi: the unit has no per-unit RF calibration in flash; the stock driver
+ * uses fixed per-model template EEPROMs, embedded here verbatim
+ * (MT7628_EEPROM_20140317.bin / MT7612E_EEPROM_20161011.bin). MAC addresses
+ * come from the llconfig item in the config partition (set from userspace).
+ */
+/dts-v1/;
+
+#include "mt7628an.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	compatible = "netgear,ex5000", "mediatek,mt7628an-soc";
+	model = "NETGEAR EX5000";
+
+	chosen {
+		bootargs = "console=ttyS0,115200";
+	};
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		/* Power amber is driven by U-Boot only (not wired to a Linux GPIO) */
+		led_power: led-0 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio 43 GPIO_ACTIVE_LOW>;
+		};
+
+		led-1 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&gpio 40 GPIO_ACTIVE_LOW>;
+		};
+
+		led-2 {
+			color = <LED_COLOR_ID_AMBER>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&gpio 42 GPIO_ACTIVE_LOW>;
+		};
+
+		/* Router / Device LEDs: amber = green + red lit together */
+		led-3 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "router";
+			gpios = <&gpio 38 GPIO_ACTIVE_LOW>;
+		};
+
+		led-4 {
+			color = <LED_COLOR_ID_RED>;
+			function = "router";
+			gpios = <&gpio 37 GPIO_ACTIVE_LOW>;
+		};
+
+		led-5 {
+			color = <LED_COLOR_ID_GREEN>;
+			function = "device";
+			gpios = <&gpio 4 GPIO_ACTIVE_LOW>;
+		};
+
+		led-6 {
+			color = <LED_COLOR_ID_RED>;
+			function = "device";
+			gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		/*
+		 * Verified on hardware 2026-12-16: reset = GPIO5, wps = GPIO11.
+		 * The third button (Power On/Off) is a hardware power switch, not a GPIO.
+		 */
+		reset {
+			label = "reset";
+			gpios = <&gpio 5 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+
+		wps {
+			label = "wps";
+			gpios = <&gpio 11 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+		};
+	};
+};
+
+&state_default {
+	gpio {
+		/* i2s=GPIO2,3 i2c=GPIO4,5 refclk=GPIO37 wdt=GPIO38 pNled_an=GPIO43..39 */
+		groups = "i2s", "i2c", "refclk", "wdt",
+			 "p0led_an", "p1led_an", "p2led_an", "p3led_an", "p4led_an";
+		function = "gpio";
+	};
+};
+
+&spi0 {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <40000000>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x0 0x10000>;
+				read-only;
+			};
+
+			/*
+			 * TBS config item store: 0x10000 primary, 0x20000 backup.
+			 * Holds the per-unit MAC (valid "llconfig" item, position not
+			 * fixed: read by /lib/functions/netgear-ex5000.sh). Writable so
+			 * the first-boot script can append a new llconfig item
+			 * (disables the U-Boot boot checksum).
+			 */
+			partition@10000 {
+				label = "config";
+				reg = <0x10000 0x20000>;
+			};
+
+			partition@30000 {
+				label = "pot";
+				reg = <0x30000 0x10000>;
+				read-only;
+			};
+
+			partition@40000 {
+				compatible = "lzma";
+				label = "firmware";
+				reg = <0x40000 0x7b0000>;
+			};
+
+			partition@7f0000 {
+				label = "cert";
+				reg = <0x7f0000 0x10000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&esw {
+	mediatek,portmap = <0x3e>;
+};
+
+&wmac {
+	status = "okay";
+
+	mediatek,eeprom-data = [
+		28 76 00 02 00 0c 43 e1 76 28 00 00 00 00 00 00
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		00 00 00 00 20 00 00 00 00 0c 43 e1 76 29 00 0c
+		43 e1 76 2a 22 34 00 20 ff ff 00 01 00 00 00 00
+		00 00 22 00 00 00 00 00 30 00 00 00 00 00 00 00
+		82 00 00 94 40 b0 c0 ca 23 00 00 00 40 ca 23 00
+		00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+		00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+		00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+		00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+		c2 c2 c2 c2 c2 c0 c0 c2 c2 c2 c2 c2 c0 c0 00 00
+		00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+		00 00 00 00 00 00 00 00 00 1a 22 2a 31 35 01 35
+		39 40 46 4d 7f 7f 7f 00 00 00 00 00 00 00 00 00
+		11 1d 11 1d 1c 35 1c 35 1e 35 1e 35 17 19 17 19
+		00 00 00 00 c0 00 80 88 0a 00 00 00 00 00 00 00
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		00 00 00 00 00 00 00 00 00 00 00 00 00 00 77 00
+		11 1d 11 1d 15 7f 15 7f 17 7f 17 7f 10 3b 10 3b
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+	];
+};
+
+&pcie {
+	status = "okay";
+};
+
+&pcie0 {
+	wifi@0,0 {
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		ieee80211-freq-limit = <5000000 6000000>;
+
+		mediatek,eeprom-data = [
+			62 76 01 00 00 00 00 00 00 00 12 76 c3 14 00 00
+			00 00 12 76 c3 14 00 00 00 00 ff ff ff ff ff ff
+			ff ff 37 d8 9d 00 ff 7f fd 9b ff ff ff ff ff ff
+			ff ff ff ff 22 ff 00 20 ff ff b4 01 00 00 00 00
+			00 00 ff d7 00 82 00 00 00 82 00 00 00 80 e0 01
+			00 00 00 00 00 ba 84 0a 1a 00 00 00 83 0b 1a 00
+			00 00 7a 06 1f 00 00 7a 06 1f 00 00 78 08 1f 00
+			00 7e 02 1f 00 00 76 16 1f 00 00 75 1c 1f 00 00
+			79 0a 1f 00 00 79 0a 1f 00 00 7b 06 1f 00 00 77
+			14 1f 00 00 7e 05 1f 00 00 79 11 1f 00 00 00 00
+			c3 c3 c4 c4 00 00 c4 c4 c4 82 c4 c4 c4 82 00 00
+			00 00 c4 c4 c2 00 00 00 00 00 00 00 00 00 83 83
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff 00 00 00 ff ff ff ff ff ff ff
+			0f ca 74 c5 e8 07 30 3d 01 b0 08 26 00 0e 04 15
+			00 8a 00 40 00 00 00 08 00 9d 08 00 12 c0 00 00
+			08 20 04 2a 90 00 00 24 01 04 54 08 d0 a0 28 20
+			ff ff ff ff ff ff ff 08 ff ff ff ff ff ff 00 00
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+			c0 81 82 c3 04 45 46 07 08 09 ff ff ff ff ff ff
+			ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff
+		];
+	};
+};
+
+&ehci {
+	status = "disabled";
+};
+
+&ohci {
+	status = "disabled";
+};

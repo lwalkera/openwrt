@@ -1,0 +1,109 @@
+#!/bin/sh
+# NETGEAR EX5000 has no Ethernet port: on first boot enable the WPA2 setup network
+# "EX5000 Setup" (setup_radioN) on both radios so the device is reachable (LuCI at
+# http://192.168.1.1). ex5000-watch turns it off once a repeater uplink works.
+# Key = the WPS PIN printed on the label (read from the unit's own config store),
+# falling back to the label MAC without colons. No secret is stored in the image.
+# Runs once (uci-defaults): changes made later in LuCI/uci are kept.
+. /lib/functions.sh
+[ "$(board_name)" = "netgear,ex5000" ] || exit 0
+. /lib/functions/netgear-ex5000.sh
+
+SSID='EX5000 Setup'
+KEY=$(ex5000_get_wps_pin) || KEY=$(ex5000_get_mac | tr -d ':')
+[ ${#KEY} -ge 8 ] || { logger -t ex5000-wifi "no usable key; leaving Wi-Fi as is"; exit 1; }
+
+# sysupgrade keeps /etc/config but runs uci-defaults again: only set up Wi-Fi on a fresh config
+# (setup network not created yet), never touch an existing repeater / own-AP setup.
+if ! uci -q get wireless.setup_radio0 >/dev/null && ! uci -q get wireless.setup_radio1 >/dev/null && \
+   [ "$(uci -q get wireless.default_radio0.ssid)" != "$SSID" ]; then
+[ -s /etc/config/wireless ] || wifi config
+for radio in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+	uci set wireless.$radio.disabled='0'
+	uci set wireless.$radio.country='US'
+	# your own access point (named later in LuCI or by ex5000-watch as "<upstream>_EXT"): off for now
+	uci -q get wireless.default_$radio >/dev/null && uci set wireless.default_$radio.disabled='1'
+	# the setup network, a separate AP: turned off by ex5000-watch once the uplink works
+	iface="setup_$radio"
+	uci set wireless.$iface=wifi-iface
+	uci set wireless.$iface.device="$radio"
+	uci set wireless.$iface.network='lan'
+	uci set wireless.$iface.mode='ap'
+	uci set wireless.$iface.ssid="$SSID"
+	uci set wireless.$iface.encryption='psk2'
+	uci set wireless.$iface.key="$KEY"
+	[ "$(uci -q get wireless.$radio.band)" = 2g ] && uci set wireless.$iface.multicast_to_unicast_all='1'
+	uci set wireless.$iface.disabled='0'
+done
+uci commit wireless
+fi
+uci commit wireless
+
+# Repeater + guest groundwork (no credentials). `ex5000-repeater` adds the uplink
+# (wireless sta_*, network wwan) + relayd bridge, and the guest APs (wireless guest_*).
+uci set network.wwan=interface
+uci set network.wwan.proto='dhcp'
+# guest: own bridge + subnet; the guest APs attach to it when enabled
+uci set network.guest_dev=device
+uci set network.guest_dev.type='bridge'
+uci set network.guest_dev.name='br-guest'
+uci set network.guest_dev.bridge_empty='1'
+uci set network.guest=interface
+uci set network.guest.proto='static'
+uci set network.guest.device='br-guest'
+uci set network.guest.ipaddr='192.168.3.1'
+uci set network.guest.netmask='255.255.255.0'
+uci commit network
+uci set dhcp.guest=dhcp
+uci set dhcp.guest.interface='guest'
+uci set dhcp.guest.start='100'
+uci set dhcp.guest.limit='150'
+uci set dhcp.guest.leasetime='1h'
+uci commit dhcp
+
+# firewall: uplink "wwan" in its own zone. lan<->wwan open (relayd repeater, no NAT for
+# main-network clients); guest -> wwan only, NAT restricted to the guest subnet.
+uci set firewall.wwan=zone
+uci set firewall.wwan.name='wwan'
+uci set firewall.wwan.input='ACCEPT'
+uci set firewall.wwan.output='ACCEPT'
+uci set firewall.wwan.forward='ACCEPT'
+uci set firewall.wwan.masq='1'
+uci -q delete firewall.wwan.masq_src
+uci add_list firewall.wwan.masq_src='192.168.3.0/24'
+uci -q delete firewall.wwan.network
+uci add_list firewall.wwan.network='wwan'
+uci set firewall.guest=zone
+uci set firewall.guest.name='guest'
+uci set firewall.guest.input='REJECT'
+uci set firewall.guest.output='ACCEPT'
+uci set firewall.guest.forward='REJECT'
+uci -q delete firewall.guest.network
+uci add_list firewall.guest.network='guest'
+for fw in lan_wwan:lan:wwan wwan_lan:wwan:lan guest_wwan:guest:wwan; do
+	n=${fw%%:*}; src=${fw#*:}; src=${src%%:*}; dst=${fw##*:}
+	uci set firewall.fwd_$n=forwarding
+	uci set firewall.fwd_$n.src="$src"
+	uci set firewall.fwd_$n.dest="$dst"
+done
+uci set firewall.guest_dhcp=rule
+uci set firewall.guest_dhcp.name='Allow-Guest-DHCP'
+uci set firewall.guest_dhcp.src='guest'
+uci set firewall.guest_dhcp.proto='udp'
+uci set firewall.guest_dhcp.dest_port='67-68'
+uci set firewall.guest_dhcp.target='ACCEPT'
+uci set firewall.guest_dns=rule
+uci set firewall.guest_dns.name='Allow-Guest-DNS'
+uci set firewall.guest_dns.src='guest'
+uci -q delete firewall.guest_dns.proto
+uci add_list firewall.guest_dns.proto='tcp'
+uci add_list firewall.guest_dns.proto='udp'
+uci set firewall.guest_dns.dest_port='53'
+uci set firewall.guest_dns.target='ACCEPT'
+# keep wwan out of the lan zone (older images put it there)
+lanzone=$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='lan'$/\1/p" | head -n1)
+[ -n "$lanzone" ] && uci -q del_list firewall.$lanzone.network='wwan'
+uci commit firewall
+
+logger -t ex5000-wifi "AP '$SSID' enabled on all radios (key: label WPS PIN); wwan + guest prepared"
+exit 0

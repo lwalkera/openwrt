@@ -1,0 +1,7 @@
+#!/bin/sh
+# LuCI tags its page-script URLs (luci.js?v=<version>-<mtime of the package DB>) and lets browsers
+# cache them. Our images all carry the OpenWrt build date as that mtime, so the tag never changes
+# and browsers keep running old page scripts after an upgrade. Give the DB a fresh mtime once per
+# flash (uci-defaults run once after each install/sysupgrade) so every browser loads the new pages.
+touch /lib/apk/db/installed 2>/dev/null
+exit 0

@@ -1,0 +1,103 @@
+#!/bin/sh
+# ex5000-watch: manage the "EX5000 Setup" network (setup_radioN) around the repeater uplink.
+#  - uplink configured (a wireless.sta_* enabled) AND wwan has an IPv4 address AND its gateway
+#    answers ping, twice in a row  ->  setup network off. If no own access point is configured
+#    (default_radioN enabled), create "<upstream>_EXT" with the upstream's key first (like stock),
+#    so clients always have a network.
+#  - uplink configured but broken for DOWN_LIMIT seconds  ->  setup network back on (the EX5000
+#    has no Ethernet port: this keeps it reachable).
+#  - not repeating -> setup network on.
+#  - uplink still associated but the gateway doesn't answer (seen after an mt76x2e firmware/TX-hang
+#    reset under load: the station's queued frames stay stuck, RX works, TX is dead) -> repair:
+#    2 failed checks in a row: disconnect + reconnect via wpa_supplicant (flushes the station);
+#    5: restart the radios ("wifi up"); then back off ~8 min before the next round.
+#    Not done when the upstream is simply gone (not associated): wpa_supplicant retries by itself.
+# One pass with "once" (tests); otherwise loops every INTERVAL seconds (procd service).
+. /lib/functions.sh
+INTERVAL=${EX5000_WATCH_INTERVAL:-20}
+DOWN_LIMIT=${EX5000_WATCH_DOWN_LIMIT:-300}
+STATE=${EX5000_WATCH_STATE:-/tmp/ex5000-watch.state}
+REP=${EX5000_REPEATER:-/usr/sbin/ex5000-repeater}
+
+log() { logger -t ex5000-watch "$*"; }
+radios() { uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'; }
+
+uplink_radio() { local r; for r in $(radios); do [ "$(uci -q get wireless.sta_$r.disabled)" = 0 ] && { echo $r; return 0; }; done; return 1; }
+setup_is_on() { local r; for r in $(radios); do [ "$(uci -q get wireless.setup_$r.disabled)" = 0 ] && return 0; done; return 1; }
+own_ap_on() { local r; for r in $(radios); do [ "$(uci -q get wireless.default_$r.disabled)" = 0 ] && return 0; done; return 1; }
+
+uplink_ok() { # wwan has IPv4 and the gateway answers ping
+	local st ip gw
+	st=$(ubus call network.interface.wwan status 2>/dev/null) || return 1
+	ip=$(echo "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+	gw=$(echo "$st" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | head -n1)
+	[ -n "$ip" ] && [ -n "$gw" ] || return 1
+	ping -c 2 -W 2 "$gw" >/dev/null 2>&1
+}
+
+# uplink interfaces = those with a wpa_supplicant ubus object (only station interfaces have one)
+sta_ifaces() { ubus list 'wpa_supplicant.*' 2>/dev/null | sed -n 's/^wpa_supplicant\.//p'; }
+sta_associated() { local i; for i in $(sta_ifaces); do iw dev "$i" link 2>/dev/null | grep -q '^Connected' && return 0; done; return 1; }
+sta_reconnect() {
+	local i
+	for i in $(sta_ifaces); do
+		ubus call wpa_supplicant.$i control '{"command":"DISCONNECT"}' >/dev/null 2>&1
+		sleep 2
+		ubus call wpa_supplicant.$i control '{"command":"RECONNECT"}' >/dev/null 2>&1
+	done
+}
+REPAIR_RECONNECT=${EX5000_WATCH_REPAIR_RECONNECT:-2}
+REPAIR_RESTART=${EX5000_WATCH_REPAIR_RESTART:-5}
+REPAIR_BACKOFF=${EX5000_WATCH_REPAIR_BACKOFF:-25}   # checks to wait after a radio restart
+
+# state file: "<consecutive ok> <first-failure epoch or 0> <consecutive associated-but-dead checks>"
+read_state() { set -- $(cat "$STATE" 2>/dev/null); OKS=${1:-0}; FAIL_SINCE=${2:-0}; DEAD=${3:-0}; }
+write_state() { echo "$OKS $FAIL_SINCE $DEAD" > "$STATE"; }
+
+repair() { # uplink associated but no traffic: escalate
+	DEAD=$((DEAD + 1))
+	if [ $DEAD -eq $REPAIR_RECONNECT ]; then
+		log "uplink associated but gateway unreachable: reconnecting the uplink"
+		sta_reconnect
+	elif [ $DEAD -eq $REPAIR_RESTART ]; then
+		log "uplink still dead after reconnect: restarting the radios"
+		wifi up
+		DEAD=$((-REPAIR_BACKOFF))
+	fi
+}
+
+pass() {
+	local r now
+	"$REP" migrate >/dev/null 2>&1
+	read_state
+	now=$(date +%s)
+	if ! r=$(uplink_radio); then
+		OKS=0; FAIL_SINCE=0; DEAD=0; write_state
+		setup_is_on || { log "not repeating: setup network on"; "$REP" setup on >/dev/null 2>&1; }
+		return 0
+	fi
+	if uplink_ok; then
+		OKS=$((OKS + 1)); FAIL_SINCE=0; DEAD=0; write_state
+		if [ $OKS -ge 2 ] && setup_is_on; then
+			if ! own_ap_on; then
+				ssid=$(uci -q get wireless.sta_$r.ssid); key=$(uci -q get wireless.sta_$r.key); enc=$(uci -q get wireless.sta_$r.encryption)
+				log "uplink up; creating access point \"${ssid}_EXT\" on both bands"
+				"$REP" ap "${ssid}_EXT" "$key" both "${enc:-psk2}" >/dev/null 2>&1
+			fi
+			log "uplink up (address + gateway ping): setup network off"
+			"$REP" setup off >/dev/null 2>&1
+		fi
+	else
+		OKS=0
+		[ "$FAIL_SINCE" = 0 ] && FAIL_SINCE=$now
+		if sta_associated; then repair; elif [ $DEAD -gt 0 ]; then DEAD=0; fi
+		write_state
+		if ! setup_is_on && [ $((now - FAIL_SINCE)) -ge $DOWN_LIMIT ]; then
+			log "uplink down for $((now - FAIL_SINCE))s: setup network back on"
+			"$REP" setup on >/dev/null 2>&1
+		fi
+	fi
+}
+
+[ "$1" = once ] && { pass; exit 0; }
+while true; do pass; sleep $INTERVAL; done

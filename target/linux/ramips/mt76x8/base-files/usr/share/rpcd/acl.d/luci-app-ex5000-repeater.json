@@ -1,0 +1,20 @@
+{
+	"luci-app-ex5000-repeater": {
+		"description": "NETGEAR EX5000 repeater setup (runs /usr/sbin/ex5000-repeater)",
+		"read": {
+			"file": {
+				"/usr/sbin/ex5000-repeater status": [ "exec" ],
+				"/usr/sbin/ex5000-repeater scan": [ "exec" ],
+				"/usr/sbin/ex5000-repeater scan-start": [ "exec" ],
+				"/usr/sbin/ex5000-repeater scan-result": [ "exec" ],
+				"/usr/sbin/ex5000-repeater config": [ "exec" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/ex5000-repeater": [ "exec" ],
+				"/usr/sbin/ex5000-repeater *": [ "exec" ]
+			}
+		}
+	}
+}

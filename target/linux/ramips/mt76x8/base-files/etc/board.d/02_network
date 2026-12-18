@@ -25,6 +25,7 @@ ramips_setup_interfaces()
 	qding,qc202|\
 	ravpower,rp-wd009|\
 	tama,w06|\
+	netgear,ex5000|\
 	tplink,re200-v2|\
 	tplink,re200-v3|\
 	tplink,re200-v4|\
@@ -276,6 +277,11 @@ ramips_setup_macs()
 	case $board in
 	asus,rt-ac1200)
 		wan_mac=$(mtd_get_mac_binary factory 0x22)
+		;;
+	netgear,ex5000)
+		. /lib/functions/netgear-ex5000.sh
+		lan_mac=$(ex5000_get_mac)
+		label_mac=$lan_mac
 		;;
 	elecom,wrc-1167fs)
 		wan_mac=$(mtd_get_mac_binary factory 0x22)
