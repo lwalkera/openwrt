@@ -10,6 +10,11 @@ PHYNBR=${DEVPATH##*/phy}
 board=$(board_name)
 
 case "$board" in
+	netgear,ex5000)
+		. /lib/functions/netgear-ex5000.sh
+		mac=$(ex5000_get_mac) && \
+			macaddr_add "$mac" "$PHYNBR" > /sys${DEVPATH}/macaddress
+		;;
 	hiwifi,hc5761a|\
 	hiwifi,hc5861b)
 		[ "$PHYNBR" = "1" ] && \

@@ -1,0 +1,330 @@
+#!/bin/sh
+# ex5000-repeater: make the NETGEAR EX5000 repeat an upstream Wi-Fi network.
+#
+#   ex5000-repeater <ssid> <key> [auto|2g|5g] [psk2|sae-mixed|sae|psk-mixed|none]
+#   ex5000-repeater off       back to setup mode (APs only, local DHCP server)
+#   ex5000-repeater status
+#   ex5000-repeater scan      list upstream networks: band<TAB>signal<TAB>encryption<TAB>channel<TAB>ssid
+#   ex5000-repeater scan-start | scan-result   same, in the background (prints RUNNING until done;
+#                             used by LuCI: scanning takes the radios off-channel, so clients blip)
+#   ex5000-repeater ap <ssid> <key> [both|2g|5g] [psk2|sae-mixed|sae|psk-mixed|none]
+#                             set the access point(s) the EX5000 serves (default: both bands)
+#   ex5000-repeater guest <ssid> <key> [both|2g|5g] [enc]   isolated guest AP(s): own subnet
+#                             192.168.3.0/24, internet only (NAT via the uplink), no LAN access
+#   ex5000-repeater guest off
+#   ex5000-repeater config    current settings as "name<TAB>value" lines (used by LuCI to prefill)
+#   ex5000-repeater setup on|off   the "EX5000 Setup" network (setup_radioN). ex5000-watch turns
+#                             it off once the uplink has an address and pings its gateway, and
+#                             back on if the uplink stays down for 5 minutes.
+#
+# Joins the upstream as a client ("sta_<radio>", network "wwan", DHCP) on the radio
+# matching its band (auto = scan, prefer 5 GHz), and bridges it to "lan" with the
+# relayd pseudo-bridge (interface "repeater_bridge"), like the stock firmware's
+# repeater: clients of the EX5000's access points get addresses from the upstream
+# router. The AP on the uplink radio follows the upstream's channel; the other
+# radio's AP is independent. Manage the EX5000 afterwards at its wwan address
+# (shown by "status" and in the upstream router's DHCP list).
+. /lib/functions.sh
+[ -f /lib/functions/system.sh ] && . /lib/functions/system.sh
+[ -f /lib/functions/netgear-ex5000.sh ] && . /lib/functions/netgear-ex5000.sh
+
+radios() { uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'; }
+radio_band() { uci -q get wireless.$1.band; }
+radio_for_band() { for r in $(radios); do [ "$(radio_band $r)" = "$1" ] && { echo $r; return 0; }; done; return 1; }
+
+# Uplink MAC: mt76x02 hardware only receives unicast for extra interfaces whose MAC differs from
+# the radio's base MAC in byte 0 bits 1-4 (mt76x02_add_interface). A random or unrelated MAC makes
+# the upstream's unicast replies (auth/assoc) vanish ("authentication ... timed out"). So use the
+# radio's base MAC (2.4 GHz = unit MAC, 5 GHz = unit MAC + 1) with the locally administered bit.
+sta_macaddr() { # <radio>
+	local base idx=0
+	base=$(ex5000_get_mac 2>/dev/null) || return 1
+	[ "$(radio_band $1)" = 5g ] && idx=1
+	macaddr_setbit_la "$(macaddr_add "$base" $idx)"
+}
+
+# Apply wireless changes. With an uplink (sta) on a radio, OpenWrt starts that radio's AP only
+# after the uplink (re)associates; a plain "wifi reload" keeps the uplink connected, so the AP
+# stays down ("link is down", no channel). Restart the radios instead so the AP follows.
+wifi_apply() {
+	local r
+	for r in $(radios); do
+		if [ "$(uci -q get wireless.sta_$r.disabled)" = 0 ]; then wifi up; return; fi
+	done
+	wifi reload
+}
+
+# 2.4 GHz (MT7628, mt7603): clients were seen not to receive broadcast frames (relayed DHCP
+# OFFERs never accepted; worked once converted to unicast). Send group frames as unicast there.
+mcast_fix() { # <radio> <iface>
+	[ "$(radio_band $1)" = 2g ] && uci set wireless.$2.multicast_to_unicast_all='1'
+	return 0
+}
+
+# setup network: separate APs "setup_<radio>"; migrate older installs where the setup AP was default_<radio>
+SETUP_SSID='EX5000 Setup'
+migrate_setup() {
+	local r changed=0
+	for r in $(radios); do
+		if ! uci -q get wireless.setup_$r >/dev/null && [ "$(uci -q get wireless.default_$r.ssid)" = "$SETUP_SSID" ]; then
+			uci rename wireless.default_$r=setup_$r
+			changed=1
+		fi
+	done
+	[ $changed = 1 ] && uci commit wireless
+	return 0
+}
+
+setup_ap() { # on|off
+	local r v=1
+	[ "$1" = on ] && v=0
+	migrate_setup
+	for r in $(radios); do uci -q get wireless.setup_$r >/dev/null && uci set wireless.setup_$r.disabled=$v; done
+	uci commit wireless
+	wifi_apply
+}
+
+radio_ifname() {
+	ubus call network.wireless status 2>/dev/null | jsonfilter -e "@.$1.interfaces[0].ifname" 2>/dev/null
+}
+
+scan() { # one line per network seen: band, signal (dBm), encryption, ssid (strongest first)
+	local r ifn b
+	for r in $(radios); do
+		ifn=$(radio_ifname $r); b=$(radio_band $r)
+		[ -n "$ifn" ] || continue
+		iwinfo "$ifn" scan 2>/dev/null | awk -v band="$b" '
+			function flush() { if (ssid != "") printf "%s\t%s\t%s\t%s\t%s\n", band, sig, enc, ch, ssid; ssid = ""; sig = ""; enc = ""; ch = "" }
+			/^Cell / { flush() }
+			/ESSID: "/ { s = $0; sub(/^.*ESSID: "/, "", s); sub(/"[[:space:]]*$/, "", s); ssid = s }
+			/Signal: / { s = $0; sub(/^.*Signal: /, "", s); sub(/ dBm.*$/, "", s); sig = s }
+			/Encryption: / { s = $0; sub(/^.*Encryption: /, "", s); enc = s }
+			/Channel: [0-9]/ && ch == "" { s = $0; sub(/^.*Channel: /, "", s); sub(/[^0-9].*$/, "", s); ch = s }
+			END { flush() }'
+	done | sort -t "$(printf '\t')" -k2,2nr
+}
+
+SCAN_OUT=/tmp/ex5000-scan.txt
+SCAN_PID=/tmp/ex5000-scan.pid
+
+scan_running() { [ -f $SCAN_PID ] && kill -0 "$(cat $SCAN_PID)" 2>/dev/null; }
+
+scan_start() {
+	scan_running && { echo RUNNING; return 0; }
+	rm -f $SCAN_OUT
+	# fully detached: rpcd (LuCI) waits for stdout/stderr to close
+	( scan > $SCAN_OUT.tmp; mv $SCAN_OUT.tmp $SCAN_OUT; rm -f $SCAN_PID ) </dev/null >/dev/null 2>&1 &
+	echo $! > $SCAN_PID
+	echo STARTED
+}
+
+scan_result() {
+	if scan_running; then echo RUNNING
+	elif [ -f $SCAN_OUT ]; then cat $SCAN_OUT
+	else echo NONE
+	fi
+}
+
+# best upstream match: prints "<band> <channel>" (strongest signal first, as scan sorts)
+upstream_lookup() { # <ssid> [2g|5g]
+	scan | awk -F '\t' -v ssid="$1" -v want="$2" '$5 == ssid && (want == "" || $1 == want) { print $1, $4; exit }'
+}
+
+# --- current settings for LuCI: "name<TAB>value" lines -------------------------------
+kv() { printf '%s\t%s\n' "$1" "$2"; }
+
+group_config() { # <iface prefix> <output prefix>: enabled ifaces first, else stored (disabled) ones
+	local p=$1 o=$2 r pass s k e first band
+	for pass in enabled any; do
+		first=
+		for r in $(radios); do
+			uci -q get wireless.${p}_$r >/dev/null || continue
+			[ "$pass" = enabled ] && [ "$(uci -q get wireless.${p}_$r.disabled)" != 0 ] && continue
+			[ -n "$(uci -q get wireless.${p}_$r.ssid)" ] || continue
+			s=$(uci -q get wireless.${p}_$r.ssid); k=$(uci -q get wireless.${p}_$r.key); e=$(uci -q get wireless.${p}_$r.encryption)
+			if [ -z "$first" ]; then
+				first=$r; ssid=$s; key=$k; enc=$e; band=$(radio_band $r)
+			elif [ "$s" = "$ssid" ] && [ "$k" = "$key" ] && [ "$e" = "$enc" ]; then
+				band=both
+			fi
+		done
+		[ -n "$first" ] && break
+	done
+	[ -n "$first" ] || return 0
+	kv ${o}_ssid "$ssid"; kv ${o}_key "$key"; kv ${o}_enc "$enc"; kv ${o}_band "$band"
+}
+
+show_config() {
+	local r sta=
+	for r in $(radios); do [ "$(uci -q get wireless.sta_$r.disabled)" = 0 ] && sta=$r; done
+	if [ -z "$sta" ]; then
+		for r in $(radios); do [ -n "$(uci -q get wireless.sta_$r.ssid)" ] && sta=$r; done
+	fi
+	if [ -n "$sta" ]; then
+		kv up_ssid "$(uci -q get wireless.sta_$sta.ssid)"
+		kv up_key "$(uci -q get wireless.sta_$sta.key)"
+		kv up_enc "$(uci -q get wireless.sta_$sta.encryption)"
+		kv up_band "$(radio_band $sta)"
+		kv up_active "$( [ "$(uci -q get wireless.sta_$sta.disabled)" = 0 ] && echo 1 || echo 0 )"
+	fi
+	group_config default ap
+	group_config guest guest
+}
+
+status() {
+	local r
+	for r in $(radios); do
+		echo "$r ($(radio_band $r)): uplink $( [ "$(uci -q get wireless.sta_$r.disabled)" = 0 ] && echo "-> $(uci -q get wireless.sta_$r.ssid)" || echo off )"
+	done
+	for r in $(radios); do
+		uci -q get wireless.default_$r >/dev/null || { echo "$r ($(radio_band $r)): access point (not set)"; continue; }
+		echo "$r ($(radio_band $r)): access point \"$(uci -q get wireless.default_$r.ssid)\" ($(uci -q get wireless.default_$r.encryption)) $( [ "$(uci -q get wireless.default_$r.disabled)" = 1 ] && echo disabled || echo on )"
+	done
+	for r in $(radios); do
+		[ "$(uci -q get wireless.guest_$r.disabled)" = 0 ] && echo "$r ($(radio_band $r)): guest AP \"$(uci -q get wireless.guest_$r.ssid)\" ($(uci -q get wireless.guest_$r.encryption))"
+	done
+	local su=off; for r in $(radios); do [ "$(uci -q get wireless.setup_$r.disabled)" = 0 ] && su=on; done
+	echo "setup network \"$SETUP_SSID\": $su"
+	echo "relay bridge: $(uci -q get network.repeater_bridge.proto || echo off)  lan DHCP server: $( [ "$(uci -q get dhcp.lan.ignore)" = 1 ] && echo off || echo on )"
+	echo "wwan address: $(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || echo none)"
+}
+
+off() {
+	local r
+	for r in $(radios); do uci -q set wireless.sta_$r.disabled='1'; done
+	uci -q delete network.repeater_bridge
+	uci set dhcp.lan.ignore='0'
+	migrate_setup
+	for r in $(radios); do uci -q get wireless.setup_$r >/dev/null && uci set wireless.setup_$r.disabled='0'; done
+	uci commit wireless; uci commit network; uci commit dhcp
+	wifi_apply; /etc/init.d/network reload; /etc/init.d/dnsmasq restart
+	echo "setup mode: access points only, DHCP server on lan (192.168.1.1)"
+}
+
+ap() { # <ssid> <key> [both|2g|5g] [enc]
+	local ssid="$1" key="$2" which="${3:-both}" enc="${4:-psk2}" r iface n=0
+	[ -n "$ssid" ] || { echo "access point name (SSID) required" >&2; return 1; }
+	[ "$enc" = none ] || [ ${#key} -ge 8 ] || { echo "key must be at least 8 characters" >&2; return 1; }
+	case "$which" in both|2g|5g) ;; *) echo "band must be both, 2g or 5g" >&2; return 1 ;; esac
+	for r in $(radios); do
+		[ "$which" = both ] || [ "$(radio_band $r)" = "$which" ] || continue
+		iface="default_$r"
+		uci -q get wireless.$iface >/dev/null || {
+			uci set wireless.$iface=wifi-iface
+			uci set wireless.$iface.device="$r"
+			uci set wireless.$iface.network='lan'
+			uci set wireless.$iface.mode='ap'
+		}
+		uci set wireless.$iface.ssid="$ssid"
+		uci set wireless.$iface.encryption="$enc"
+		if [ "$enc" = none ]; then uci -q delete wireless.$iface.key; else uci set wireless.$iface.key="$key"; fi
+		mcast_fix $r $iface
+		uci set wireless.$iface.disabled='0'
+		uci set wireless.$r.disabled='0'
+		n=$((n + 1))
+	done
+	[ $n -gt 0 ] || { echo "no matching radio" >&2; return 1; }
+	uci commit wireless
+	wifi_apply
+	echo "access point \"$ssid\" set on $which ($n radio(s))"
+}
+
+guest() { # <ssid> <key> [both|2g|5g] [enc]  |  off
+	local ssid="$1" key="$2" which="${3:-both}" enc="${4:-psk2}" r iface n=0
+	if [ "$ssid" = off ]; then
+		for r in $(radios); do uci -q set wireless.guest_$r.disabled='1'; done
+		uci commit wireless; wifi_apply
+		echo "guest network off"; return 0
+	fi
+	[ -n "$ssid" ] || { echo "guest network name (SSID) required" >&2; return 1; }
+	[ "$enc" = none ] || [ ${#key} -ge 8 ] || { echo "key must be at least 8 characters" >&2; return 1; }
+	case "$which" in both|2g|5g) ;; *) echo "band must be both, 2g or 5g" >&2; return 1 ;; esac
+	uci -q get network.guest >/dev/null || { echo "guest network not prepared (first-boot setup missing)" >&2; return 1; }
+	for r in $(radios); do
+		iface="guest_$r"
+		if [ "$which" != both ] && [ "$(radio_band $r)" != "$which" ]; then
+			uci -q set wireless.$iface.disabled='1'; continue
+		fi
+		uci -q get wireless.$iface >/dev/null || {
+			uci set wireless.$iface=wifi-iface
+			uci set wireless.$iface.device="$r"
+			uci set wireless.$iface.network='guest'
+			uci set wireless.$iface.mode='ap'
+			uci set wireless.$iface.isolate='1'
+		}
+		uci set wireless.$iface.ssid="$ssid"
+		uci set wireless.$iface.encryption="$enc"
+		if [ "$enc" = none ]; then uci -q delete wireless.$iface.key; else uci set wireless.$iface.key="$key"; fi
+		mcast_fix $r $iface
+		uci set wireless.$iface.disabled='0'
+		n=$((n + 1))
+	done
+	[ $n -gt 0 ] || { echo "no matching radio" >&2; return 1; }
+	uci commit wireless
+	wifi_apply
+	echo "guest network \"$ssid\" on $which ($n radio(s)): 192.168.3.0/24, internet only"
+}
+
+case "$1" in
+""|-h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+status) status; exit 0 ;;
+scan) scan; exit 0 ;;
+scan-start) scan_start; exit 0 ;;
+scan-result) scan_result; exit 0 ;;
+config) migrate_setup; show_config; exit 0 ;;
+ap) shift; ap "$@"; exit $? ;;
+guest) shift; guest "$@"; exit $? ;;
+setup) case "$2" in on|off) setup_ap "$2"; echo "setup network $2"; exit 0 ;; *) echo "usage: $0 setup on|off" >&2; exit 1 ;; esac ;;
+migrate) migrate_setup; exit 0 ;;
+off) off; exit 0 ;;
+esac
+
+SSID="$1"; KEY="$2"; BAND="${3:-auto}"; ENC="${4:-psk2}"
+[ "$ENC" = none ] || [ ${#KEY} -ge 8 ] || { echo "key must be at least 8 characters" >&2; exit 1; }
+
+case "$BAND" in auto|2g|5g) ;; *) echo "band must be auto, 2g or 5g" >&2; exit 1 ;; esac
+WANT=; [ "$BAND" = auto ] || WANT=$BAND
+set -- $(upstream_lookup "$SSID" "$WANT")
+UBAND=$1; UCH=$2
+if [ -z "$UBAND" ]; then
+	[ "$BAND" = auto ] && { echo "\"$SSID\" not found by scan; give the band (2g or 5g) explicitly" >&2; exit 1; }
+	UBAND=$BAND; UCH=
+	echo "note: \"$SSID\" not seen on $BAND; keeping the radio's channel" >&2
+fi
+RADIO=$(radio_for_band $UBAND) || { echo "no $UBAND radio" >&2; exit 1; }
+migrate_setup
+# the radio can use one channel at a time: put it (and any AP on it) on the upstream's channel
+[ -n "$UCH" ] && uci set wireless.$RADIO.channel="$UCH"
+
+for r in $(radios); do
+	sta="sta_$r"
+	uci -q get wireless.$sta >/dev/null || {
+		uci set wireless.$sta=wifi-iface
+		uci set wireless.$sta.device="$r"
+		uci set wireless.$sta.mode='sta'
+		uci set wireless.$sta.network='wwan'
+	}
+	if [ "$r" = "$RADIO" ]; then
+		mac=$(sta_macaddr $r) && uci set wireless.$sta.macaddr="$mac"
+		uci set wireless.$sta.ssid="$SSID"
+		uci set wireless.$sta.encryption="$ENC"
+		if [ "$ENC" = none ]; then uci -q delete wireless.$sta.key; else uci set wireless.$sta.key="$KEY"; fi
+		uci set wireless.$sta.disabled='0'
+	else
+		uci set wireless.$sta.disabled='1'
+	fi
+done
+
+uci set network.wwan=interface
+uci set network.wwan.proto='dhcp'
+uci set network.repeater_bridge=interface
+uci set network.repeater_bridge.proto='relay'
+uci -q delete network.repeater_bridge.network
+uci add_list network.repeater_bridge.network='lan'
+uci add_list network.repeater_bridge.network='wwan'
+uci set dhcp.lan.ignore='1'
+uci commit wireless; uci commit network; uci commit dhcp
+wifi_apply; /etc/init.d/network reload; /etc/init.d/dnsmasq restart
+echo "repeating \"$SSID\" on $RADIO ($(radio_band $RADIO)${UCH:+, channel $UCH}); clients now get addresses from the upstream router."
+echo "\"$SETUP_SSID\" turns off automatically once the uplink is up (ex5000-watch)."
+echo "Check with: ex5000-repeater status   (manage the EX5000 at its wwan address)"
