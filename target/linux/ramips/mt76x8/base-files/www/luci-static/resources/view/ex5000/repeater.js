@@ -125,11 +125,16 @@ return view.extend({
 		var gKey = E('input', { 'class': 'cbi-input-password', 'type': 'password', 'placeholder': _('Guest password (8 or more characters)') });
 		var gBand = bandSel(_('Both bands'));
 		var gEnc = encSel();
+		var gBlock = E('select', { 'class': 'cbi-input-select' }, [
+			E('option', { 'value': 'private' }, _('All private networks (10.x, 172.16-31.x, 192.168.x)')),
+			E('option', { 'value': 'upstream' }, cfg.up_subnet ? _('Only the upstream network (%s)').format(cfg.up_subnet) : _('Only the upstream network'))
+		]);
 
 		/* prefill from the current settings (stored values even if that part is currently off) */
 		fill(ssid, cfg.up_ssid); fill(key, cfg.up_key); fillSelect(band, cfg.up_band); fillSelect(enc, cfg.up_enc);
 		fill(apSsid, cfg.ap_ssid); fill(apKey, cfg.ap_key); fillSelect(apBand, cfg.ap_band); fillSelect(apEnc, cfg.ap_enc);
 		fill(gSsid, cfg.guest_ssid); fill(gKey, cfg.guest_key); fillSelect(gBand, cfg.guest_band); fillSelect(gEnc, cfg.guest_enc);
+		fillSelect(gBlock, cfg.guest_block);
 
 		found.addEventListener('change', function() {
 			var n = nets[+found.value];
@@ -217,6 +222,13 @@ return view.extend({
 			return apply([ 'guest', gSsid.value, gKey.value, gBand.value, gEnc.value ], _('Enabling guest network'), '');
 		}
 
+		function setBlock() {
+			return run([ 'guest-block', gBlock.value ]).then(function(r) {
+				ui.addNotification(null, E('pre', { 'style': 'white-space:pre-wrap' }, r.out), r.code === 0 ? 'info' : 'danger');
+				return refresh();
+			});
+		}
+
 		function guestOff() {
 			return apply([ 'guest', 'off' ], _('Disabling guest network'), '');
 		}
@@ -271,11 +283,15 @@ return view.extend({
 
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', _('Guest network')),
-				E('div', { 'class': 'cbi-section-descr' }, _('Separate, isolated network (192.168.3.0/24) with internet access only: guests cannot reach your devices, each other, or this page. Needs an active upstream for internet.')),
+				E('div', { 'class': 'cbi-section-descr' }, _('Separate, isolated network (192.168.3.0/24) with internet access: guests cannot reach each other or this page, and are blocked from the networks chosen below. Needs an active upstream for internet.')),
 				E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('Network name (SSID)')), E('div', { 'class': 'cbi-value-field' }, gSsid) ]),
 				E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('Password')), E('div', { 'class': 'cbi-value-field' }, pwField(gKey)) ]),
 				E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('Bands')), E('div', { 'class': 'cbi-value-field' }, gBand) ]),
 				E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('Security')), E('div', { 'class': 'cbi-value-field' }, gEnc) ]),
+				E('div', { 'class': 'cbi-value' }, [ E('label', { 'class': 'cbi-value-title' }, _('Block guests from')), E('div', { 'class': 'cbi-value-field' }, [
+					gBlock, ' ',
+					E('button', { 'class': 'cbi-button cbi-button-save', 'click': ui.createHandlerFn(this, setBlock) }, _('Save'))
+				]) ]),
 				E('div', { 'class': 'cbi-page-actions' }, [
 					E('button', { 'class': 'cbi-button cbi-button-negative', 'click': ui.createHandlerFn(this, guestOff) }, _('Disable guest network')), ' ',
 					E('button', { 'class': 'cbi-button cbi-button-apply', 'click': ui.createHandlerFn(this, setGuest) }, _('Enable / update guest network'))

@@ -1,0 +1,8 @@
+#!/bin/sh
+# NETGEAR EX5000: with "block only the upstream subnet" (ex5000.guest.block=upstream), keep the
+# guest firewall rule on the uplink's current subnet when wwan comes up or its address changes.
+[ "$INTERFACE" = wwan ] || exit 0
+case "$ACTION" in ifup|ifupdate) ;; *) exit 0 ;; esac
+[ "$(uci -q get ex5000.guest.block)" = upstream ] || exit 0
+/usr/sbin/ex5000-repeater guest-block >/dev/null 2>&1
+exit 0
