@@ -56,10 +56,11 @@ wifi_apply() {
 	wifi reload
 }
 
-# 2.4 GHz (MT7628, mt7603): clients were seen not to receive broadcast frames (relayed DHCP
-# OFFERs never accepted; worked once converted to unicast). Send group frames as unicast there.
+# Earlier versions set multicast_to_unicast_all on 2.4 GHz APs because clients missed broadcast
+# frames (relayed DHCP offers). The real cause was the 2.4 GHz radio running on the template
+# EEPROM's crystal trim; the DTS now merges the chip's OTP calibration. Drop the workaround.
 mcast_fix() { # <radio> <iface>
-	[ "$(radio_band $1)" = 2g ] && uci set wireless.$2.multicast_to_unicast_all='1'
+	uci -q delete wireless.$2.multicast_to_unicast_all
 	return 0
 }
 
