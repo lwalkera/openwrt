@@ -100,6 +100,21 @@ uci add_list firewall.guest_dns.proto='tcp'
 uci add_list firewall.guest_dns.proto='udp'
 uci set firewall.guest_dns.dest_port='53'
 uci set firewall.guest_dns.target='ACCEPT'
+# guests may not reach the upstream LAN: rule "guest_block" (guest -> wwan, REJECT), mode in
+# /etc/config/ex5000 (private = all private ranges, default; upstream = only the uplink's subnet,
+# maintained by ex5000-repeater guest-block + hotplug). Created once; an existing setting is kept.
+[ -f /etc/config/ex5000 ] || { : > /etc/config/ex5000; } 2>/dev/null
+uci -q get ex5000.guest >/dev/null || { uci set ex5000.guest=guest; uci set ex5000.guest.block='private'; uci commit ex5000; }
+if ! uci -q get firewall.guest_block >/dev/null; then
+	uci set firewall.guest_block=rule
+	uci set firewall.guest_block.name='Block-Guest-LAN'
+	uci set firewall.guest_block.src='guest'
+	uci set firewall.guest_block.dest='wwan'
+	uci set firewall.guest_block.family='ipv4'
+	uci set firewall.guest_block.proto='all'
+	uci set firewall.guest_block.target='REJECT'
+	for n in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16; do uci add_list firewall.guest_block.dest_ip="$n"; done
+fi
 # keep wwan out of the lan zone (older images put it there)
 lanzone=$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='lan'$/\1/p" | head -n1)
 [ -n "$lanzone" ] && uci -q del_list firewall.$lanzone.network='wwan'

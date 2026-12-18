@@ -12,6 +12,8 @@
 #   ex5000-repeater guest <ssid> <key> [both|2g|5g] [enc]   isolated guest AP(s): own subnet
 #                             192.168.3.0/24, internet only (NAT via the uplink), no LAN access
 #   ex5000-repeater guest off
+#   ex5000-repeater guest-block [private|upstream]   what guests may not reach: all private ranges
+#                             (default) or only the upstream subnet; no argument = re-apply (hotplug)
 #   ex5000-repeater config    current settings as "name<TAB>value" lines (used by LuCI to prefill)
 #   ex5000-repeater setup on|off   the "EX5000 Setup" network (setup_radioN). ex5000-watch turns
 #                             it off once the uplink has an address and pings its gateway, and
@@ -169,6 +171,9 @@ show_config() {
 	fi
 	group_config default ap
 	group_config guest guest
+	kv guest_block "$(guest_block_mode)"
+	kv guest_block_nets "$(uci -q get firewall.guest_block.dest_ip)"
+	kv up_subnet "$(upstream_subnet)"
 }
 
 status() {
@@ -186,6 +191,7 @@ status() {
 	local su=off; for r in $(radios); do [ "$(uci -q get wireless.setup_$r.disabled)" = 0 ] && su=on; done
 	echo "setup network \"$SETUP_SSID\": $su"
 	echo "relay bridge: $(uci -q get network.repeater_bridge.proto || echo off)  lan DHCP server: $( [ "$(uci -q get dhcp.lan.ignore)" = 1 ] && echo off || echo on )"
+	echo "guests blocked from: $(uci -q get firewall.guest_block.dest_ip || echo 'nothing (no rule)') ($(guest_block_mode))"
 	echo "wwan address: $(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || echo none)"
 }
 
@@ -265,8 +271,64 @@ guest() { # <ssid> <key> [both|2g|5g] [enc]  |  off
 	echo "guest network \"$ssid\" on $which ($n radio(s)): 192.168.3.0/24, internet only"
 }
 
+# --- guest isolation from the upstream/private networks ---------------------------------------
+# firewall rule "guest_block" (guest -> wwan, IPv4, REJECT) placed before the guest->wwan forwarding.
+# Mode in /etc/config/ex5000 (ex5000.guest.block): "private" = 10/8 172.16/12 192.168/16 169.254/16,
+# "upstream" = only the uplink's current subnet (kept up to date by /etc/hotplug.d/iface/50-ex5000-guest-block).
+PRIVATE_NETS='10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16'
+
+upstream_subnet() { # "<network>/<prefix>" of the wwan address, or nothing
+	local st ip p a b c d n m
+	st=$(ubus call network.interface.wwan status 2>/dev/null) || return 1
+	ip=$(echo "$st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null)
+	p=$(echo "$st" | jsonfilter -e '@["ipv4-address"][0].mask' 2>/dev/null)
+	[ -n "$ip" ] && [ -n "$p" ] && [ "$p" -ge 8 ] 2>/dev/null && [ "$p" -le 32 ] || return 1
+	set -- $(echo "$ip" | tr . ' '); [ $# = 4 ] || return 1
+	n=$(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 )); m=$(( (0xffffffff << (32 - p)) & 0xffffffff )); n=$(( n & m ))
+	echo "$(( (n >> 24) & 255 )).$(( (n >> 16) & 255 )).$(( (n >> 8) & 255 )).$(( n & 255 ))/$p"
+}
+
+guest_block_mode() { local m; m=$(uci -q get ex5000.guest.block); echo "${m:-private}"; }
+
+guest_block() { # [private|upstream]
+	local mode=$1 nets old n
+	if [ -n "$mode" ]; then
+		case "$mode" in private|upstream) ;; *) echo "guest-block: mode must be private or upstream" >&2; return 1 ;; esac
+		[ -f /etc/config/ex5000 ] || { : > /etc/config/ex5000; } 2>/dev/null
+		uci -q get ex5000.guest >/dev/null || uci set ex5000.guest=guest
+		uci set ex5000.guest.block="$mode"
+		uci commit ex5000
+	fi
+	mode=$(guest_block_mode)
+	old=$(uci -q get firewall.guest_block.dest_ip)
+	if [ "$mode" = upstream ]; then
+		nets=$(upstream_subnet) || nets=
+		# uplink down/unknown: keep the last applied subnet; never applied yet: block all private ranges
+		[ -n "$nets" ] || nets=$old
+		[ -n "$nets" ] || nets=$PRIVATE_NETS
+	else
+		nets=$PRIVATE_NETS
+	fi
+	uci set firewall.guest_block=rule
+	uci set firewall.guest_block.name='Block-Guest-LAN'
+	uci set firewall.guest_block.src='guest'
+	uci set firewall.guest_block.dest='wwan'
+	uci set firewall.guest_block.family='ipv4'
+	uci set firewall.guest_block.proto='all'
+	uci set firewall.guest_block.target='REJECT'
+	if [ "$nets" != "$old" ]; then
+		uci -q delete firewall.guest_block.dest_ip
+		for n in $nets; do uci add_list firewall.guest_block.dest_ip="$n"; done
+		uci commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1
+	else
+		uci commit firewall
+	fi
+	echo "guests blocked from: $nets ($mode)"
+}
+
 case "$1" in
-""|-h|--help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+""|-h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 status) status; exit 0 ;;
 scan) scan; exit 0 ;;
 scan-start) scan_start; exit 0 ;;
@@ -274,6 +336,7 @@ scan-result) scan_result; exit 0 ;;
 config) migrate_setup; show_config; exit 0 ;;
 ap) shift; ap "$@"; exit $? ;;
 guest) shift; guest "$@"; exit $? ;;
+guest-block) guest_block "$2"; exit $? ;;
 setup) case "$2" in on|off) setup_ap "$2"; echo "setup network $2"; exit 0 ;; *) echo "usage: $0 setup on|off" >&2; exit 1 ;; esac ;;
 migrate) migrate_setup; exit 0 ;;
 off) off; exit 0 ;;
