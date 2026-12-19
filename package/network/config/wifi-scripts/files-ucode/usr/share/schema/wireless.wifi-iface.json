@@ -265,6 +265,10 @@
 			"type": "boolean",
 			"default": false
 		},
+		"disable_vht": {
+			"description": "Station: do not use VHT (802.11ac), associate as HT (802.11n, up to 40 MHz)",
+			"type": "boolean"
+		},
 		"disassoc_low_ack": {
 			"description": "Disassociate stations based on excessive transmission failures or other indications of connection loss. This depends on the driver capabilities and may not be available with all drivers.",
 			"type": "boolean",
