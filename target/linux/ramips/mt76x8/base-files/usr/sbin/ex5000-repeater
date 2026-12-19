@@ -373,6 +373,14 @@ for r in $(radios); do
 		uci set wireless.$sta.ssid="$SSID"
 		uci set wireless.$sta.encryption="$ENC"
 		if [ "$ENC" = none ]; then uci -q delete wireless.$sta.key; else uci set wireless.$sta.key="$KEY"; fi
+		# 5 GHz: the uplink follows the radio's width. A station negotiates VHT80 whatever htmode
+		# says (htmode only shapes the AP), so below 80 MHz associate as HT (up to 40 MHz)
+		if [ "$(radio_band $r)" = 5g ]; then
+			case "$(uci -q get wireless.$r.htmode)" in
+			VHT80|VHT160|'') uci -q delete wireless.$sta.disable_vht ;;
+			*) uci set wireless.$sta.disable_vht='1' ;;
+			esac
+		fi
 		uci set wireless.$sta.disabled='0'
 	else
 		uci set wireless.$sta.disabled='1'

@@ -21,6 +21,9 @@ if ! uci -q get wireless.setup_radio0 >/dev/null && ! uci -q get wireless.setup_
 for radio in $(uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
 	uci set wireless.$radio.disabled='0'
 	uci set wireless.$radio.country='US'
+	# 5 GHz at 40 MHz: on a marginal uplink 80 MHz gave heavy retries and beacon-loss bursts;
+	# ex5000-repeater makes the uplink follow (disable_vht)
+	[ "$(uci -q get wireless.$radio.band)" = 5g ] && uci set wireless.$radio.htmode='VHT40'
 	# your own access point (named later in LuCI or by ex5000-watch as "<upstream>_EXT"): off for now
 	uci -q get wireless.default_$radio >/dev/null && uci set wireless.default_$radio.disabled='1'
 	# the setup network, a separate AP: turned off by ex5000-watch once the uplink works
